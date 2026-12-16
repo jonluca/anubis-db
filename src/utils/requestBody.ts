@@ -10,7 +10,7 @@ const readBody = async (request: Request): Promise<string> => {
   }
 
   const reader = request.body.getReader();
-  let bytes = new Uint8Array(16_384);
+  let bytes: Uint8Array | undefined;
   let length = 0;
   try {
     for (;;) {
@@ -23,11 +23,17 @@ const readBody = async (request: Request): Promise<string> => {
         void reader.cancel().catch(() => {});
         throw new InputLimitError("Request body exceeds 3 MB");
       }
+      if (!bytes) {
+        // Most bodies arrive in one chunk. Allocate a buffer only if more follow.
+        bytes = value;
+        length = nextLength;
+        continue;
+      }
       if (nextLength > bytes.length) {
         const expanded = new Uint8Array(
           Math.min(
             MAX_REQUEST_BODY_BYTES,
-            Math.max(nextLength, bytes.length * 2),
+            Math.max(16_384, nextLength, bytes.length * 2),
           ),
         );
         expanded.set(bytes.subarray(0, length));
@@ -39,7 +45,7 @@ const readBody = async (request: Request): Promise<string> => {
   } finally {
     reader.releaseLock();
   }
-  return new TextDecoder().decode(bytes.subarray(0, length));
+  return bytes ? new TextDecoder().decode(bytes.subarray(0, length)) : "";
 };
 
 export const parseBody = async (request: Request): Promise<unknown> => {

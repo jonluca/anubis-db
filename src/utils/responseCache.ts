@@ -1,8 +1,7 @@
 interface ResponseData {
-  body: ArrayBuffer | null;
+  body: string;
   status: number;
-  statusText: string;
-  headers: [string, string][];
+  headers: Record<string, string>;
 }
 
 interface PendingResponse {
@@ -17,29 +16,24 @@ const pendingResponses = new Map<string, PendingResponse>();
 export const getCachedResponse = async (
   cacheKey: Request,
   ctx: ExecutionContext,
-  createResponse: () => Promise<Response>,
+  createResponse: () => Promise<ResponseData>,
 ): Promise<Response> => {
-  const cache = caches.default;
-  const cachedResponse = await cache.match(cacheKey);
-  if (cachedResponse) {
-    return cachedResponse;
+  let pending = pendingResponses.get(cacheKey.url);
+  if (!pending) {
+    const cachedResponse = await caches.default.match(cacheKey);
+    if (cachedResponse) {
+      return cachedResponse;
+    }
+    // Another request may have started a fill while the lookup was in flight.
+    pending = pendingResponses.get(cacheKey.url);
   }
 
-  let pending = pendingResponses.get(cacheKey.url);
   if (!pending) {
     const entry: PendingResponse = {
       invalidated: false,
-      // Workers streams belong to their creating request. Share only buffered
-      // data, then construct each response in its caller's request context.
-      response: Promise.resolve().then(async () => {
-        const response = await createResponse();
-        return {
-          body: response.body === null ? null : await response.arrayBuffer(),
-          status: response.status,
-          statusText: response.statusText,
-          headers: [...response.headers],
-        };
-      }),
+      // Worker streams belong to their request. Share only the serialized
+      // body and headers, then construct a fresh Response for each caller.
+      response: createResponse(),
     };
     pending = entry;
     pendingResponses.set(cacheKey.url, entry);
@@ -53,7 +47,7 @@ export const getCachedResponse = async (
             response.status < 300 &&
             !entry.invalidated
           ) {
-            entry.cacheWrite = cache.put(
+            entry.cacheWrite = caches.default.put(
               cacheKey,
               new Response(response.body, response),
             );

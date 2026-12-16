@@ -10,6 +10,11 @@ interface DomainSubdomainsRecord {
 
 const MAX_SUBDOMAINS = 10_000;
 const MAX_SUBDOMAINS_JSON_BYTES = 2_000_000;
+const SMALL_ARRAY_BYTES = 4_096;
+const COUNT_LIMIT_MESSAGE =
+  "Subdomain limit exceeded: domains support at most 10,000 unique subdomains";
+const BYTE_LIMIT_MESSAGE =
+  "Subdomains JSON is too large for D1: limit is 2,000,000 bytes";
 
 interface MergeState {
   created: number;
@@ -19,7 +24,7 @@ interface MergeState {
 }
 
 // IN builds an indexed input set once, avoiding a stored-array scan per input.
-// Materialize only scalar metadata and additions, keeping stored JSON scans bounded.
+// Leave additions lazy so disjoint inputs can use the original JSON directly.
 const MERGE_INPUTS_SQL = `
   WITH existing AS MATERIALIZED (
     SELECT id, subdomains_json,
@@ -41,7 +46,7 @@ const MERGE_INPUTS_SQL = `
         WHERE type = 'text' AND value IN (SELECT value FROM incoming)
       ) AS matches_json
     FROM stored_entries
-  ), additions AS MATERIALIZED (
+  ), additions AS NOT MATERIALIZED (
     SELECT value, position FROM incoming WHERE value NOT IN (
       SELECT value FROM json_each((SELECT matches_json FROM stored_summary))
     )
@@ -68,12 +73,12 @@ const MERGE_SUBDOMAINS_SQL = `${MERGE_INPUTS_SQL}, candidate AS MATERIALIZED (
       rtrim((SELECT subdomains_json FROM existing), char(9) || char(10) || char(13) || ' '),
       1,
       length(rtrim((SELECT subdomains_json FROM existing), char(9) || char(10) || char(13) || ' ')) - 1
-    ) || ',' || substr((
-      SELECT json_group_array(value) FROM (SELECT value FROM additions ORDER BY position)
-    ), 2)
-  ELSE (
-    SELECT json_group_array(value) FROM (SELECT value FROM additions ORDER BY position)
-  ) END AS subdomains_json
+    ) || ',' || substr(
+      -- The bound array is already unique and ordered. Rebuild only for overlaps.
+      CASE WHEN inserted_count = json_array_length(?2) THEN ?2 ELSE (
+        SELECT json_group_array(value) FROM (SELECT value FROM additions ORDER BY position)
+      ) END, 2)
+  ELSE ?2 END AS subdomains_json
   FROM merge_state
   WHERE valid AND inserted_count > 0 AND NOT exceeds_count_limit
 ), merged AS MATERIALIZED (
@@ -154,59 +159,89 @@ class DomainsModel {
     domain: string,
     subdomains: string[],
   ): Promise<DomainResult> {
+    const result = (
+      insertedSubdomainCount: number,
+      created = false,
+    ): DomainResult => ({
+      domain,
+      acceptedSubdomainCount: subdomains.length,
+      insertedSubdomainCount,
+      created,
+    });
     if (subdomains.length === 0) {
-      return {
-        domain,
-        acceptedSubdomainCount: 0,
-        insertedSubdomainCount: 0,
-        created: false,
-      };
+      return result(0);
     }
 
     const uniqueSubdomains = [...new Set(subdomains)];
     const incomingJson = JSON.stringify(uniqueSubdomains);
-    if (
-      new TextEncoder().encode(incomingJson).length > MAX_SUBDOMAINS_JSON_BYTES
-    ) {
-      throw new SubdomainLimitError(
-        "Subdomains JSON is too large for D1: limit is 2,000,000 bytes",
-      );
+    const encoder = new TextEncoder();
+    const incomingBytes = encoder.encode(incomingJson).length;
+    if (incomingBytes > MAX_SUBDOMAINS_JSON_BYTES) {
+      throw new SubdomainLimitError(BYTE_LIMIT_MESSAGE);
     }
 
-    // A scalar JSON length check reads one indexed domain row. Only full arrays
-    // leave D1, avoiding repeated billable JSON scans for requests that cannot add.
-    const fullDomain = await db
+    // Return the array for full domains, small rows, or submissions at least as
+    // large as the stored data. A NULL column leaves a large partial array in D1.
+    const existing = await db
       .prepare(
-        `SELECT subdomains_json FROM domains WHERE domain = ?
-         AND CASE WHEN json_valid(subdomains_json)
-           THEN json_array_length(subdomains_json) >= ? ELSE 0 END`,
+        `SELECT CASE
+           WHEN length(CAST(subdomains_json AS BLOB)) <= ?2 THEN subdomains_json
+           WHEN json_valid(subdomains_json) THEN
+             CASE WHEN json_array_length(subdomains_json) >= ?3 THEN subdomains_json END
+         END AS subdomains_json FROM domains WHERE domain = ?1`,
       )
-      .bind(domain, MAX_SUBDOMAINS)
+      .bind(domain, Math.max(SMALL_ARRAY_BYTES, incomingBytes), MAX_SUBDOMAINS)
       .first<DomainSubdomainsRecord>();
-    if (fullDomain) {
-      const storedSubdomains = parseSubdomainsJson(fullDomain.subdomains_json);
-      if (!storedSubdomains) {
+
+    if (!existing) {
+      if (uniqueSubdomains.length > MAX_SUBDOMAINS) {
+        throw new SubdomainLimitError(COUNT_LIMIT_MESSAGE);
+      }
+      const created = await db
+        .prepare(
+          `INSERT INTO domains (domain, subdomains_json)
+           SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM domains WHERE domain = ?1)
+           RETURNING id`,
+        )
+        .bind(domain, incomingJson)
+        .first();
+      if (created) {
+        return result(uniqueSubdomains.length, true);
+      }
+    } else if (existing.subdomains_json !== null) {
+      const original = parseSubdomainsJson(existing.subdomains_json);
+      if (!original) {
         throw new Error(`Invalid subdomains JSON for domain: ${domain}`);
       }
-      const stored = new Set(storedSubdomains);
-      if (uniqueSubdomains.every((subdomain) => stored.has(subdomain))) {
-        return {
-          domain,
-          acceptedSubdomainCount: subdomains.length,
-          insertedSubdomainCount: 0,
-          created: false,
-        };
+      const stored = new Set(original);
+      const additions = uniqueSubdomains.filter((value) => !stored.has(value));
+      if (!additions.length) {
+        return result(0);
       }
-      if (stored.size >= MAX_SUBDOMAINS) {
-        throw new SubdomainLimitError(
-          "Subdomain limit exceeded: domains support at most 10,000 unique subdomains",
-        );
+      if (stored.size + additions.length > MAX_SUBDOMAINS) {
+        throw new SubdomainLimitError(COUNT_LIMIT_MESSAGE);
       }
-      // Legacy duplicate entries can fill an array while unique values still fit.
+
+      // Preserve legacy duplicates and order. Only replace the exact snapshot
+      // we validated, even if a concurrent write has the same timestamp.
+      const merged = JSON.stringify([...original, ...additions]);
+      if (encoder.encode(merged).length > MAX_SUBDOMAINS_JSON_BYTES) {
+        throw new SubdomainLimitError(BYTE_LIMIT_MESSAGE);
+      }
+      const updated = await db
+        .prepare(
+          `UPDATE domains SET subdomains_json = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE domain = ? AND subdomains_json = ? RETURNING id`,
+        )
+        .bind(merged, domain, existing.subdomains_json)
+        .first();
+      if (updated) {
+        return result(additions.length);
+      }
     }
 
-    // D1 executes a batch as one transaction. The metadata and conditional write
-    // share a snapshot, so counts stay exact without client-side reads or retries.
+    // Large partial rows and lost insert/update races use the atomic merge.
+    // The batch sees one snapshot and counts only this request's additions.
     const [preflight, write] = await db.batch<MergeState>([
       db
         .prepare(`${MERGE_INPUTS_SQL} SELECT * FROM merge_state`)
@@ -222,22 +257,12 @@ class DomainsModel {
     }
 
     if (state.inserted_count > 0 && write.meta.changes === 0) {
-      if (state.exceeds_count_limit) {
-        throw new SubdomainLimitError(
-          "Subdomain limit exceeded: domains support at most 10,000 unique subdomains",
-        );
-      }
       throw new SubdomainLimitError(
-        "Subdomains JSON is too large for D1: limit is 2,000,000 bytes",
+        state.exceeds_count_limit ? COUNT_LIMIT_MESSAGE : BYTE_LIMIT_MESSAGE,
       );
     }
 
-    return {
-      domain,
-      acceptedSubdomainCount: subdomains.length,
-      insertedSubdomainCount: state.inserted_count,
-      created: Boolean(state.created),
-    };
+    return result(state.inserted_count, Boolean(state.created));
   }
 }
 

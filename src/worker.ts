@@ -521,6 +521,20 @@ const homePage = `<!DOCTYPE html>
 
 const CACHE_TTL_SECONDS = 300;
 const PUBLIC_CACHE_CONTROL = `public, max-age=${CACHE_TTL_SECONDS}, s-maxage=${CACHE_TTL_SECONDS}`;
+const CORS_HEADERS = { "Access-Control-Allow-Origin": "*" };
+const JSON_HEADERS = {
+  ...CORS_HEADERS,
+  "Content-Type": "application/json; charset=utf-8",
+};
+const PUBLIC_JSON_HEADERS = {
+  ...JSON_HEADERS,
+  "Cache-Control": PUBLIC_CACHE_CONTROL,
+};
+const HOME_HEADERS = {
+  ...CORS_HEADERS,
+  "Content-Type": "text/html; charset=utf-8",
+  "Cache-Control": PUBLIC_CACHE_CONTROL,
+};
 
 export default {
   async fetch(
@@ -529,6 +543,10 @@ export default {
     ctx: ExecutionContext,
   ): Promise<Response> {
     const response = await handleRequest(request, env, ctx);
+    if (response.headers.get("Access-Control-Allow-Origin") === "*") {
+      return response;
+    }
+    // Older edge cache entries have immutable headers and predate cached CORS.
     const corsResponse = new Response(response.body, response);
     corsResponse.headers.set("Access-Control-Allow-Origin", "*");
     return corsResponse;
@@ -540,29 +558,33 @@ const handleRequest = async (
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response> => {
-  const url = new URL(request.url);
-  const pathname = stripAnubisPrefix(url.pathname);
+  const { url, pathname, domainParam } = routeFor(request);
   const isHomePage = pathname === "/" || pathname === "";
 
   if (request.method === "GET" && isHomePage) {
-    return getCachedResponse(cacheKeyFor(request), ctx, () =>
-      Promise.resolve(html(homePage, withPublicCache())),
-    );
+    return getCachedResponse(keyForPath(url, "/"), ctx, async () => ({
+      body: homePage,
+      status: 200,
+      headers: HOME_HEADERS,
+    }));
   }
 
   if (request.method === "HEAD" && isHomePage) {
-    return html("", withPublicCache());
+    return new Response("", { headers: HOME_HEADERS });
   }
 
-  const subdomainsMatch = pathname.match(/^\/subdomains\/([^/]+)\/?$/);
-  if (!subdomainsMatch) {
-    return text("404", { status: 404 });
+  if (!domainParam) {
+    return new Response("404", {
+      status: 404,
+      headers: { ...CORS_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
+    });
   }
 
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
       headers: {
+        ...CORS_HEADERS,
         Allow: "GET, POST, OPTIONS",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
@@ -571,24 +593,24 @@ const handleRequest = async (
     });
   }
 
-  const domain = cleanDomain(decodeDomainParam(subdomainsMatch[1]));
+  const domain = domainFromParam(domainParam);
 
   if (request.method === "GET") {
-    return handleGetSubdomains(request, env, ctx, domain);
+    return handleGetSubdomains(url, env, ctx, domain);
   }
 
   if (request.method === "POST") {
-    return handlePostSubdomains(request, env, ctx, domain);
+    return handlePostSubdomains(request, env, ctx, url, domain);
   }
 
-  return json(
-    { error: "Method not allowed" },
-    { status: 405, headers: { Allow: "GET, POST, OPTIONS" } },
-  );
+  return new Response(JSON.stringify({ error: "Method not allowed" }), {
+    status: 405,
+    headers: { ...JSON_HEADERS, Allow: "GET, POST, OPTIONS" },
+  });
 };
 
 const handleGetSubdomains = async (
-  request: Request,
+  url: URL,
   env: Env,
   ctx: ExecutionContext,
   domain: string,
@@ -597,16 +619,16 @@ const handleGetSubdomains = async (
     return sendErrorResponse(403, "Invalid domain");
   }
 
-  return getCachedResponse(cacheKeyFor(request), ctx, async () => {
+  return getCachedResponse(keyForDomain(url, domain), ctx, async () => {
     try {
       const subdomains = await Domains.getSubdomains(env.DB, domain);
-      return json(subdomains, withPublicCache());
+      return {
+        body: JSON.stringify(subdomains),
+        status: 200,
+        headers: PUBLIC_JSON_HEADERS,
+      };
     } catch (error) {
-      return sendErrorResponse(
-        500,
-        `Error retrieving domain: ${domain}`,
-        error,
-      );
+      return errorData(500, `Error retrieving domain: ${domain}`, error);
     }
   });
 };
@@ -615,6 +637,7 @@ const handlePostSubdomains = async (
   request: Request,
   env: Env,
   ctx: ExecutionContext,
+  url: URL,
   domain: string,
 ) => {
   if (!verifyDomain(domain)) {
@@ -672,17 +695,17 @@ const handlePostSubdomains = async (
     const statusCode = result.created ? 201 : 200;
 
     if (result.insertedSubdomainCount > 0) {
-      ctx.waitUntil(invalidateCachedResponse(cacheKeyFor(request)));
+      ctx.waitUntil(invalidateCachedResponse(keyForDomain(url, domain)));
     }
 
-    return json(
-      {
+    return new Response(
+      JSON.stringify({
         domain: result.domain,
         created: result.created,
         acceptedSubdomainCount: result.acceptedSubdomainCount,
         insertedSubdomainCount: result.insertedSubdomainCount,
-      },
-      { status: statusCode },
+      }),
+      { status: statusCode, headers: JSON_HEADERS },
     );
   } catch (error) {
     if (
@@ -702,15 +725,22 @@ const handlePostSubdomains = async (
 const stripAnubisPrefix = (pathname: string) =>
   pathname === "/anubis" ? "/" : pathname.replace(/^\/anubis(?=\/)/, "");
 
-const decodeDomainParam = (domainParam: string) => {
+const routeFor = (request: Request) => {
+  const url = new URL(request.url);
+  const pathname = stripAnubisPrefix(url.pathname);
+  const domainParam = pathname.match(/^\/subdomains\/([^/]+)\/?$/)?.[1];
+  return { url, pathname, domainParam };
+};
+
+const domainFromParam = (domainParam: string) => {
   try {
-    return decodeURIComponent(domainParam);
+    return cleanDomain(decodeURIComponent(domainParam));
   } catch {
     return "";
   }
 };
 
-const sendErrorResponse = (
+const errorData = (
   statusCode: number,
   errorMessage: string,
   error?: unknown,
@@ -719,71 +749,36 @@ const sendErrorResponse = (
     console.error(errorMessage, error);
   }
 
-  return json({ error: errorMessage }, { status: statusCode });
+  return {
+    body: JSON.stringify({ error: errorMessage }),
+    status: statusCode,
+    headers: JSON_HEADERS,
+  };
 };
 
-const json = (body: unknown, init: ResponseInit = {}) =>
-  new Response(JSON.stringify(body), {
-    ...init,
-    headers: withContentType(init.headers, "application/json; charset=utf-8"),
-  });
+const sendErrorResponse = (
+  statusCode: number,
+  errorMessage: string,
+  error?: unknown,
+) => {
+  const data = errorData(statusCode, errorMessage, error);
+  return new Response(data.body, data);
+};
 
-const html = (body: string, init: ResponseInit = {}) =>
-  new Response(body, {
-    ...init,
-    headers: withContentType(init.headers, "text/html; charset=utf-8"),
-  });
+const keyForPath = (url: URL, pathname: string) => {
+  const origin =
+    url.host === "anubisdb.com" || url.host === "www.anubisdb.com"
+      ? "https://anubisdb.com"
+      : url.origin;
+  return new Request(origin + pathname);
+};
 
-const text = (body: string, init: ResponseInit = {}) =>
-  new Response(body, {
-    ...init,
-    headers: withContentType(init.headers, "text/plain; charset=utf-8"),
-  });
+const keyForDomain = (url: URL, domain: string) =>
+  keyForPath(url, `/subdomains/${encodeURIComponent(domain)}`);
 
 export const cacheKeyFor = (request: Request) => {
-  const url = new URL(request.url);
-  if (url.host === "anubisdb.com" || url.host === "www.anubisdb.com") {
-    url.protocol = "https:";
-    url.hostname = "anubisdb.com";
-  }
-  const pathname = stripAnubisPrefix(url.pathname);
-  url.pathname = pathname;
-  const subdomainsMatch = pathname.match(/^\/subdomains\/([^/]+)\/?$/);
-
-  if (subdomainsMatch) {
-    const domain = cleanDomain(decodeDomainParam(subdomainsMatch[1]));
-    url.pathname = `/subdomains/${encodeURIComponent(domain)}`;
-  } else if (pathname === "/" || pathname === "") {
-    url.pathname = "/";
-  }
-
-  url.search = "";
-  url.hash = "";
-  return new Request(url, { method: "GET" });
-};
-
-const withPublicCache = (init: ResponseInit = {}): ResponseInit => ({
-  ...init,
-  headers: withHeader(init.headers, "cache-control", PUBLIC_CACHE_CONTROL),
-});
-
-const withHeader = (
-  headers: HeadersInit | undefined,
-  name: string,
-  value: string,
-) => {
-  const nextHeaders = new Headers(headers);
-  nextHeaders.set(name, value);
-  return nextHeaders;
-};
-
-const withContentType = (
-  headers: HeadersInit | undefined,
-  contentType: string,
-) => {
-  const nextHeaders = new Headers(headers);
-  if (!nextHeaders.has("content-type")) {
-    nextHeaders.set("content-type", contentType);
-  }
-  return nextHeaders;
+  const { url, pathname, domainParam } = routeFor(request);
+  return domainParam
+    ? keyForDomain(url, domainFromParam(domainParam))
+    : keyForPath(url, pathname);
 };

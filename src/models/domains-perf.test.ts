@@ -7,12 +7,14 @@ import Domains, { SubdomainLimitError } from "./domains";
 
 const measureDatabase = (db: D1Database) => {
   const metrics = {
+    calls: 0,
     bindingBytes: 0,
     resultBytes: 0,
     rowsRead: 0,
     rowsWritten: 0,
   };
   const record = (results: D1Result[]) => {
+    metrics.calls += 1;
     metrics.resultBytes += Buffer.byteLength(JSON.stringify(results));
     for (const result of results) {
       metrics.rowsRead += result.meta.rows_read;
@@ -80,6 +82,70 @@ test(
         await db.prepare(statement).run();
       }
     }
+
+    await t.test(
+      "bulk creates and overlapping submissions avoid expanding both arrays in D1",
+      async () => {
+        const domain = "bulk.test";
+        const values = Array.from(
+          { length: 10_000 },
+          (_, i) => `s${i}.${domain}`,
+        );
+        const initial = values.slice(0, 5_000);
+        const create = measureDatabase(db);
+        const created = await Domains.addSubdomainsToDomain(
+          create.db,
+          domain,
+          initial,
+        );
+        assert.equal(created.created, true);
+        assert.equal(created.insertedSubdomainCount, initial.length);
+        assert.ok(create.metrics.rowsRead < 10);
+        assert.ok(
+          create.metrics.bindingBytes <
+            Buffer.byteLength(JSON.stringify(initial)) + 100,
+        );
+
+        const replay = measureDatabase(db);
+        const unchanged = await Domains.addSubdomainsToDomain(
+          replay.db,
+          domain,
+          initial,
+        );
+        assert.equal(unchanged.insertedSubdomainCount, 0);
+        assert.equal(replay.metrics.calls, 1);
+        assert.equal(replay.metrics.rowsRead, 1);
+        assert.equal(replay.metrics.rowsWritten, 0);
+
+        const append = measureDatabase(db);
+        const changed = await Domains.addSubdomainsToDomain(
+          append.db,
+          domain,
+          values,
+        );
+        assert.equal(changed.created, false);
+        assert.equal(changed.insertedSubdomainCount, 5_000);
+        assert.ok(append.metrics.rowsRead < 10);
+        assert.deepEqual(await Domains.getSubdomains(db, domain), values);
+      },
+    );
+
+    await t.test(
+      "a duplicate subset of a small row takes one read with no write",
+      async () => {
+        const domain = "small.test";
+        const values = ["a.small.test", "b.small.test"];
+        await Domains.addSubdomainsToDomain(db, domain, values);
+        const { db: measuredDb, metrics } = measureDatabase(db);
+        const result = await Domains.addSubdomainsToDomain(measuredDb, domain, [
+          values[1],
+        ]);
+        assert.equal(result.insertedSubdomainCount, 0);
+        assert.equal(metrics.calls, 1);
+        assert.equal(metrics.rowsRead, 1);
+        assert.equal(metrics.rowsWritten, 0);
+      },
+    );
 
     await t.test(
       "twenty concurrent writers preserve values and count each addition once",

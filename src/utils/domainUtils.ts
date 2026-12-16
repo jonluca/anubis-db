@@ -17,7 +17,7 @@ export const verifyDomain = (domain: string) => {
   }
 
   const labels = normalized.split(".");
-  if (labels.length < 2 || labels.some((label) => label.length === 0)) {
+  if (labels.length < 2) {
     return false;
   }
 
@@ -55,6 +55,12 @@ const cleanHostname = (domain: string, removeWww: boolean) => {
     return "";
   }
 
+  // Plain lowercase ASCII names with an alphabetic suffix need no URL or
+  // IDNA conversion. Validation still runs on the returned hostname.
+  if (/^[a-z0-9_.-]+\.[a-z]+$/.test(domain)) {
+    return removeWww && domain.startsWith("www.") ? domain.slice(4) : domain;
+  }
+
   let cleanedDomain = domain
     .toLowerCase()
     .trim()
@@ -89,10 +95,10 @@ export const getCleanedSubdomains = (subdomains: string[]): string[] => {
 
   const cleaned = new Set<string>();
   const seenTokens = new Set<string>();
+  const separator = /,|\r\n?|\n|<br\s*\/?>/gi;
   let tokenCount = 0;
 
   for (const subdomain of subdomains) {
-    const separator = /,|\r\n?|\n|<br\s*\/?>/gi;
     let start = 0;
 
     for (;;) {

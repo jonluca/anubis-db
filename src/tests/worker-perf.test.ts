@@ -179,6 +179,61 @@ test("50 simultaneous cache misses share one read and separate response bodies",
   assert.equal(read.mock.callCount(), 1);
 });
 
+test("GETs during a read or cache write reuse the fill without another edge lookup", async (t) => {
+  const { cache, get, flush } = setup(t);
+  const match = t.mock.method(cache, "match");
+  const readGate = Promise.withResolvers<string[]>();
+  const writeGate = Promise.withResolvers<void>();
+  const read = t.mock.method(Domains, "getSubdomains", () => readGate.promise);
+  const originalPut = cache.put;
+  t.mock.method(cache, "put", async (key, response) => {
+    await writeGate.promise;
+    await originalPut(key, response);
+  });
+
+  const first = get();
+  await setImmediate();
+  assert.equal(read.mock.callCount(), 1);
+  const duringRead = get();
+  const values = ["www.example.com"];
+  readGate.resolve(values);
+  assert.deepEqual(await (await first).json(), values);
+  assert.deepEqual(await (await duringRead).json(), values);
+  assert.deepEqual(await (await get()).json(), values);
+  assert.equal(match.mock.callCount(), 1);
+
+  writeGate.resolve();
+  await flush();
+  const hit = await get();
+  assert.deepEqual(await hit.json(), values);
+  assert.equal(match.mock.callCount(), 2);
+  assert.equal(read.mock.callCount(), 1);
+});
+
+test("new fills cache CORS headers and legacy entries still allow cross-origin reads", async (t) => {
+  const { cache, get, flush, url } = setup(t);
+  const key = new Request(url);
+  const read = t.mock.method(Domains, "getSubdomains", async () => []);
+  await cache.put(key, new Response('["old.example.com"]'));
+  const legacy = await get();
+  assert.equal(legacy.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.deepEqual(await legacy.json(), ["old.example.com"]);
+  assert.equal(read.mock.callCount(), 0);
+
+  await cache.delete(key);
+  const buffer = t.mock.method(Response.prototype, "arrayBuffer");
+  const response = await get();
+  await flush();
+  assert.equal(buffer.mock.callCount(), 0);
+  assert.deepEqual(await response.json(), []);
+  const cached = await cache.match(key);
+  assert.equal(cached?.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.equal(
+    cached?.headers.get("Cache-Control"),
+    "public, max-age=300, s-maxage=300",
+  );
+});
+
 test("failed cache fills release their pending entry for a later retry", async (t) => {
   const { get, flush } = setup(t);
   t.mock.method(console, "error", () => {});

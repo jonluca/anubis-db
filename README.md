@@ -99,14 +99,18 @@ toward these input limits. Each value may contain at most 2,048 characters;
 URL-encoded requests may contain at most 100 form fields. Split larger submissions
 into separate requests. Rejected submissions do not partially add data.
 
-Additions are merged atomically in D1, so concurrent submissions preserve each
-other's values. For domains at capacity, an indexed precheck handles duplicate or
-rejected submissions without repeatedly scanning JSON values as billable rows.
-Smaller domains incur one extra indexed read; successful changes still use the
-atomic merge. Empty or duplicate-only POSTs retain cached GET results. Concurrent
-GET cache misses share a read within each Worker isolate; the edge cache retains
-the existing five-minute lifetime. HTTP/HTTPS and the apex/`www` production hosts
-share the same cache entries and invalidation.
+For nonempty submissions, the Worker checks one indexed D1 row. It fetches the
+stored array when the domain is full, the array fits in 4 KiB, or the submitted
+JSON is at least as large. This trades some data transfer for fewer billable
+row reads. Duplicate-only submissions in these cases finish after one read.
+The Worker inserts new domains only if still absent and updates fetched arrays
+only if they still match the original JSON. If another writer wins the race,
+or a small submission targets a larger partial array, D1 merges the values in
+one transaction.
+
+Empty or duplicate-only POSTs retain cached GET results. Concurrent GET cache
+misses share a read within each Worker isolate. The edge cache lasts five minutes.
+HTTP/HTTPS and the apex/`www` production hosts share cache entries and invalidation.
 
 Worker CPU time is capped at 500 ms per invocation. A production analytics review
 on September 6, 2026 covered approximately 90 days and 27.2 million requests:

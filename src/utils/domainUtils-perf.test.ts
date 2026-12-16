@@ -46,7 +46,7 @@ test("long tokens are rejected before URL parsing can discard their paths", () =
   assert.throws(() => getCleanedSubdomains([`${token}x`]), InputLimitError);
 });
 
-test("duplicate raw tokens are normalized only once", (t) => {
+test("plain hostnames skip URL parsing and duplicate URLs are parsed once", (t) => {
   const originalUrl = URL;
   let parsed = 0;
   Object.defineProperty(globalThis, "URL", {
@@ -60,8 +60,16 @@ test("duplicate raw tokens are normalized only once", (t) => {
   t.after(() => {
     Object.defineProperty(globalThis, "URL", { value: originalUrl });
   });
+  const names = Array.from(
+    { length: MAX_SUBDOMAIN_ITEMS },
+    (_, i) => `s${i}.example.com`,
+  );
+  assert.deepEqual(getCleanedSubdomains(names), names);
+  assert.equal(parsed, 0);
   assert.deepEqual(
-    getCleanedSubdomains(Array(MAX_SUBDOMAIN_ITEMS).fill("www.example.com")),
+    getCleanedSubdomains(
+      Array(MAX_SUBDOMAIN_ITEMS).fill("https://www.example.com/path"),
+    ),
     ["www.example.com"],
   );
   assert.equal(parsed, 1);
