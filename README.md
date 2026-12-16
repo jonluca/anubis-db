@@ -139,7 +139,7 @@ pnpm migrate:postgres
 pnpm run deploy
 ```
 
-Use Node.js 22.12 or newer and the pnpm version pinned in `package.json`.
+Use Node.js 22.19 or newer and the pnpm version pinned in `package.json`.
 Run `pnpm lint` for Oxlint, `pnpm format` to format with Oxfmt, and
 `pnpm format:check` to check formatting. Validate changes with `pnpm typecheck`
 and `pnpm test`.
