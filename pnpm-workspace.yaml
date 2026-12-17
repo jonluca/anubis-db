@@ -1,4 +1,6 @@
 minimumReleaseAge: 1440
+minimumReleaseAgeExclude:
+  - node@26.15.1
 
 allowBuilds:
   esbuild: false

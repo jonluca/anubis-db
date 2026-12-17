@@ -6,7 +6,7 @@
   "scripts": {
     "start": "pnpm dev",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "node --version && wrangler deploy",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "lint": "oxlint .",
@@ -33,6 +33,13 @@
   },
   "engines": {
     "node": ">=22.19.0"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "26.15.1",
+      "onFail": "download"
+    }
   },
   "packageManager": "pnpm@12.29.0"
 }
